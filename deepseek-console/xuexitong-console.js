@@ -1110,6 +1110,7 @@ try {
 el.muted = true;
 el.defaultMuted = true;
 el.volume = 0;
+el.playbackRate = 1;   // 明确锁定 1 倍速（原来只依赖页面默认值）
 await el.play();
 this._tryTimes = 0;
 this._nodeRecoveryCount = 0;
