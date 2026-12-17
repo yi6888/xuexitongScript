@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>学习通刷课控制台</title>
+<style>
+  :root{
+    --bg:#0d1117; --card:#161b22; --card2:#1c232d; --border:#2a3342;
+    --text:#e6edf3; --muted:#8b949e; --green:#3fb950; --red:#f85149;
+    --yellow:#d29922; --blue:#58a6ff; --purple:#bc8cff;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; padding:28px 20px 60px; background:radial-gradient(1200px 600px at 50% -10%, #17212e 0%, var(--bg) 60%);
+    color:var(--text); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;
+    min-height:100vh;
+  }
+  .wrap{max-width:1080px;margin:0 auto}
+  h1{font-size:22px;margin:0 0 4px;letter-spacing:.5px}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:22px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:18px 18px 16px;margin-bottom:16px}
+  .card h2{font-size:15px;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+  .card h2 .dot{width:8px;height:8px;border-radius:50%;background:var(--blue);display:inline-block}
+  .pills{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:18px}
+  .pill{display:flex;align-items:center;gap:7px;background:var(--card);border:1px solid var(--border);border-radius:999px;padding:6px 14px;font-size:13px}
+  .pill .dot{width:9px;height:9px;border-radius:50%;background:#555}
+  .pill.ok .dot{background:var(--green);box-shadow:0 0 8px rgba(63,185,80,.7)}
+  .pill.bad .dot{background:var(--red);box-shadow:0 0 8px rgba(248,81,73,.7)}
+  .btn{
+    display:inline-flex;align-items:center;gap:6px;background:var(--card2);color:var(--text);
+    border:1px solid var(--border);border-radius:8px;padding:9px 16px;font-size:13px;cursor:pointer;
+    text-decoration:none;transition:.15s;user-select:none;
+  }
+  .btn:hover{border-color:var(--blue);background:#202a38}
+  .btn.primary{background:var(--green);color:#08140c;border-color:var(--green);font-weight:700}
+  .btn.primary:hover{filter:brightness(1.1);background:var(--green)}
+  .btn.warn{border-color:#7a5a1c}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+  .step{display:flex;gap:10px;margin-bottom:10px;align-items:flex-start}
+  .step .num{flex:0 0 22px;height:22px;border-radius:50%;background:#1f6feb33;color:var(--blue);font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;margin-top:2px}
+  .step b{color:var(--text)}
+  .step .hint{color:var(--muted);font-size:12.5px}
+  .bm{display:inline-block;background:linear-gradient(135deg,#2ea043,#1f6feb);color:#fff !important;padding:10px 18px;border-radius:9px;font-weight:700;text-decoration:none;cursor:grab;border:1px solid #3fb950;box-shadow:0 2px 10px rgba(31,111,235,.25)}
+  .bm:active{cursor:grabbing}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #212935;white-space:nowrap}
+  th{color:var(--muted);font-weight:500;font-size:12px}
+  td.num{text-align:right;font-variant-numeric:tabular-nums}
+  .ok{color:var(--green)} .bad{color:var(--red)} .warn{color:var(--yellow)} .mut{color:var(--muted)}
+  pre{background:#0b0f14;border:1px solid #1f2733;border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.5;overflow:auto;max-height:190px;margin:0;color:#c8d1da}
+  code{background:#1c2430;padding:1px 6px;border-radius:5px;font-size:12px;color:#9ecbff}
+  .note{color:var(--muted);font-size:12.5px}
+  .flex-between{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  .big{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums}
+  .toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,10px);background:#1f6feb;color:#fff;padding:9px 18px;border-radius:9px;font-size:13px;opacity:0;transition:.25s;pointer-events:none;z-index:9}
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+  .tag{display:inline-block;padding:1px 7px;border-radius:5px;font-size:11.5px;background:#26303d;color:#aab6c4}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🛠 学习通刷课控制台</h1>
+  <div class="sub">本地桥 <code>127.0.0.1:37842</code> · 全部数据都在你这台机器上</div>
+
+  <div class="pills" id="pills">
+    <div class="pill" id="p-bridge"><span class="dot"></span>桥服务</div>
+    <div class="pill" id="p-ds"><span class="dot"></span>DeepSeek 答题服务</div>
+    <div class="pill" id="p-key"><span class="dot"></span>API Key</div>
+    <div class="pill" id="p-watch"><span class="dot"></span>最近上报</div>
+  </div>
+
+  <div class="card">
+    <h2><span class="dot" style="background:var(--purple)"></span>三步开始（傻瓜式）</h2>
+    <div class="step"><div class="num">1</div><div>
+      <div><b>把这个按钮拖到浏览器书签栏</b> <span class="hint">（或直接点它：如果当前不在学习通页面，它只会在别处弹「注入完成」）</span></div>
+      <div style="margin-top:8px"><a class="bm" id="bookmarklet" href="#">🚀 一键注入</a>
+        <button class="btn" onclick="copyBm()">📋 复制书签代码</button>
+        <button class="btn" onclick="copyCmd()">复制控制台代码</button>
+      </div>
+      <div class="hint" style="margin-top:6px">它是「书签脚本」：在<strong>学习通播放页</strong>点它，就会从本机拉取 <code>xt.js + popquiz.js + nightwatch.js</code> 并自动运行。</div>
+    </div></div>
+    <div class="step"><div class="num">2</div><div><b>打开学习通课程播放页</b><div class="hint">地址里有 <code>studentstudy</code>、左边能看到目录树的那种页面</div></div></div>
+    <div class="step"><div class="num">3</div><div><b>点书签栏上的「🚀 一键注入」</b><div class="hint">看到控制台日志出现脚本启动信息即可；之后它自己播视频、答弹题、切下一节</div></div></div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2><span class="dot" style="background:var(--green)"></span>服务控制</h2>
+      <div class="row">
+        <button class="btn primary" onclick="startDeepSeek()">▶ 启动 DeepSeek 服务</button>
+        <button class="btn" onclick="testAnswer()">🧪 测试答题链路</button>
+        <button class="btn" onclick="refresh()">↻ 刷新状态</button>
+      </div>
+      <div id="svc-msg" class="note" style="margin-top:10px"></div>
+    </div>
+
+    <div class="card">
+      <h2><span class="dot" style="background:var(--blue)"></span>当前状态</h2>
+      <div class="flex-between">
+        <div><div class="mut" style="font-size:12px">视频进度</div><div class="big" id="stat-t">—</div></div>
+        <div><div class="mut" style="font-size:12px">当前步骤</div><div class="big" id="stat-step" style="font-size:16px">—</div></div>
+        <div><div class="mut" style="font-size:12px">弹题已答</div><div class="big" id="stat-quiz">—</div></div>
+      </div>
+      <div class="note" style="margin-top:8px" id="stat-meta"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span class="dot" style="background:var(--blue)"></span>最近上报（watch.log）</h2>
+    <div style="max-height:260px;overflow:auto">
+      <table>
+        <thead><tr><th>时间</th><th>步骤</th><th class="num">进度</th><th class="num">弹题</th><th class="num">自救</th><th>状态</th></tr></thead>
+        <tbody id="watch-body"><tr><td colspan="6" class="mut">加载中…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2><span class="dot" style="background:var(--yellow)"></span>watchdog.log</h2>
+      <pre id="log-wd">—</pre>
+    </div>
+    <div class="card">
+      <h2><span class="dot" style="background:var(--yellow)"></span>night-report.md</h2>
+      <pre id="log-report">—</pre>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span class="dot" style="background:var(--muted)"></span>提醒（都是踩过的坑）</h2>
+    <div class="note" style="line-height:1.9">
+      · <b>电脑别睡眠</b>，否则定时器全停：<code>powercfg /change standby-timeout-ac 0</code><br>
+      · <b>别开代理</b>，视频 CDN 长连接会被掐断（ERR_CONTENT_LENGTH_MISMATCH）<br>
+      · <b>只留一个播放标签</b>，多开账号/多开页面会互相抢焦点<br>
+      · <b>题库被字体混淆</b>：题干在控制台里是乱码属正常，弹题脚本靠选项内容作答<br>
+      · 看完一整套测验若卡住：<code>__xuexitongConsoleDeepSeek.nextUnit()</code> 可手动跳下一节
+    </div>
+  </div>
+
+  <div class="note" style="text-align:center">日志文件：项目目录下的 <code>watch.log</code> / <code>night-report.md</code></div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const BRIDGE = location.origin;
+const INJECT = "javascript:(async()=>{const b='" + BRIDGE + "';for(const f of ['xt.js','popquiz.js','nightwatch.js']){await new Promise((ok,no)=>{const s=document.createElement('script');s.src=b+'/'+f;s.onload=ok;s.onerror=no;document.head.appendChild(s)});}console.log('✅ 注入完成')})()";
+document.getElementById('bookmarklet').href = INJECT;
+
+function toast(msg, ms=1800){
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(window.__toastT); window.__toastT = setTimeout(()=>t.classList.remove('show'), ms);
+}
+function copyText(text, okMsg){
+  navigator.clipboard.writeText(text).then(()=>toast(okMsg), ()=>toast('复制失败，请手动复制'));
+}
+function copyBm(){ copyText(INJECT, '已复制书签代码'); }
+function copyCmd(){
+  copyText("(async()=>{const b='" + BRIDGE + "';for(const f of ['xt.js','popquiz.js','nightwatch.js']){await new Promise((ok,no)=>{const s=document.createElement('script');s.src=b+'/'+f;s.onload=ok;s.onerror=no;document.head.appendChild(s)});console.log('✅',f)}console.log('全部注入完成')})()", '已复制控制台代码');
+}
+
+function setPill(id, ok, text){
+  const el = document.getElementById(id);
+  el.classList.remove('ok','bad'); el.classList.add(ok ? 'ok' : 'bad');
+  if (text) el.innerHTML = '<span class="dot"></span>' + text;
+}
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmtTime = iso => { if(!iso) return '—'; const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleTimeString('zh-CN', {hour12:false}); };
+
+async function refresh(){
+  try{
+    const r = await fetch('/api/status', {cache:'no-store'});
+    const s = await r.json();
+    setPill('p-bridge', true, '桥服务 正常');
+    setPill('p-ds', !!s.deepseek, s.deepseek ? 'DeepSeek 服务 正常' : 'DeepSeek 服务 未启动');
+    setPill('p-key', !!s.keyOk, s.keyOk ? ('Key ' + (s.keyMask || '已配置')) : 'Key 未配置/无效');
+    const last = s.watch && s.watch[0];
+    if (last) {
+      const idle = last.idleSec || 0;
+      setPill('p-watch', idle < 300, '最近上报 ' + fmtTime(last.at) + (idle ? '（停滞 ' + idle + 's）' : ''));
+      document.getElementById('stat-t').textContent = (last.t ?? '—') + (last.dur ? ' / ' + last.dur + 's' : '');
+      document.getElementById('stat-step').textContent = (last.step || '—') + (last.paused ? ' ⏸' : '');
+      document.getElementById('stat-quiz').textContent = last.quizOk ?? '—';
+      document.getElementById('stat-meta').textContent = `章节 ${last.chapter || '—'} · 错误码 ${last.err ?? '—'} · 自救 ${last.rescues ?? 0} 次 · 本次上报 ${fmtTime(last.at)}`;
+    } else {
+      setPill('p-watch', false, '还没有上报');
+    }
+    // 表格
+    const rows = (s.watch || []).slice(0, 20).map(w => {
+      let status = '推进中', cls = 'ok';
+      if (w.err === 2) { status = '网络中断'; cls = 'bad'; }
+      else if (w.err === 4) { status = '源不可用'; cls = 'bad'; }
+      else if ((w.rescue && w.rescue !== '') ) { status = '自救:' + w.rescue; cls = 'warn'; }
+      else if ((w.idleSec || 0) >= 240) { status = '停滞'; cls = 'warn'; }
+      else if (w.paused) { status = '暂停'; cls = 'warn'; }
+      return `<tr>
+        <td>${fmtTime(w.at)}</td>
+        <td>${esc(w.step || '—')}</td>
+        <td class="num">${w.t ?? '—'}${w.dur ? ' / ' + w.dur : ''}</td>
+        <td class="num">${w.quizOk ?? 0}</td>
+        <td class="num">${w.rescues ?? 0}</td>
+        <td class="${cls}">${esc(status)}</td>
+      </tr>`;
+    }).join('');
+    document.getElementById('watch-body').innerHTML = rows || '<tr><td colspan="6" class="mut">暂无数据</td></tr>';
+    document.getElementById('log-wd').textContent = (s.watchdogTail || []).join('\n') || '—';
+    document.getElementById('log-report').textContent = (s.reportTail || []).join('\n') || '—';
+  }catch(e){
+    setPill('p-bridge', false, '桥服务 连接失败');
+    console.error(e);
+  }
+}
+
+async function startDeepSeek(){
+  const msg = document.getElementById('svc-msg');
+  msg.textContent = '正在启动 DeepSeek 服务…';
+  try{
+    const r = await fetch('/api/start-deepseek', {method:'POST'});
+    const d = await r.json();
+    msg.textContent = d.ok ? (d.already ? 'DeepSeek 服务本来就在运行' : '✅ DeepSeek 服务已启动') : ('❌ 启动失败: ' + (d.error || '未知'));
+    refresh();
+  }catch(e){ msg.textContent = '❌ 请求失败: ' + e.message; }
+}
+
+async function testAnswer(){
+  const msg = document.getElementById('svc-msg');
+  msg.textContent = '正在测试答题链路（会真实调用一次 DeepSeek）…';
+  try{
+    const r = await fetch('/api/test-answer', {method:'POST'});
+    const d = await r.json();
+    if (r.ok) {
+      const a = (d.answers || [])[0] || {};
+      msg.textContent = '✅ 答题链路正常，返回：' + JSON.stringify(a.letters || a.letter || a);
+    } else {
+      msg.textContent = '❌ ' + (d.error || ('HTTP ' + r.status));
+    }
+  }catch(e){ msg.textContent = '❌ 请求失败: ' + e.message; }
+}
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

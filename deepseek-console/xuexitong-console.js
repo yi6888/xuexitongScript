@@ -4,6 +4,7 @@ const $ = (...args) => PAGE.jQuery(...args);
 const APP_KEY = '__xuexitongConsoleDeepSeek';
 const BOOT_TIMER_KEY = '__xuexitongConsoleDeepSeekBootTimer';
 const LOCAL_URL = 'http://127.0.0.1:37841';
+const BRIDGE_URL = 'http://127.0.0.1:37842';
 const LOCAL_TOKEN = '__LOCAL_TOKEN__';
 const startedByKeeper = PAGE.__xuexitongAutoInjected === true;
 delete PAGE.__xuexitongAutoInjected;
@@ -32,8 +33,8 @@ clearInterval(PAGE[BOOT_TIMER_KEY]);
 PAGE[BOOT_TIMER_KEY] = null;
 }
 if (!startedByKeeper) installNavigationKeeper();
-fetch(`${LOCAL_URL}/health`, {
-headers: { 'X-Xuexitong-Token': LOCAL_TOKEN },
+// 走桥服务探活：桥每次请求都会从磁盘读取最新令牌，DeepSeek 服务重启后也不会因为旧令牌失效
+fetch(`${BRIDGE_URL}/health`, {
 signal: AbortSignal.timeout(5000),
 }).then((response) => {
 if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -78,7 +79,12 @@ keeper.eval(`window.__xuexitongKeeperTimer = setInterval(function () {
                         if (Date.now() - window.__xuexitongLastInjectionAt < 30000) return;
                         window.__xuexitongLastInjectionAt = Date.now();
                         page.__xuexitongAutoInjected = true;
-                        page.eval(window.__xuexitongSource);
+                        fetch('http://127.0.0.1:37842/xt.js?ts=' + Date.now()).then(function (r) { return r.text(); }).then(function (code) {
+                            if (page.closed || page.__xuexitongConsoleDeepSeek) return;
+                            page.eval(code);
+                        }).catch(function () {
+                            try { page.eval(window.__xuexitongSource); } catch (_) {}
+                        });
                     } catch (error) {
                         if (Date.now() - (window.__xuexitongLastErrorAt || 0) > 30000) {
                             window.__xuexitongLastErrorAt = Date.now();
@@ -175,6 +181,43 @@ if (clean(target.innerText).length > 1) break;
 }
 const text = clean(target.innerText).replace(new RegExp(`^${letter}[.、．]?\\s*`), '');
 if (text) found.set(letter, { letter, text, element: target });
+}
+// 兜底1：字母与文字混在同一节点（判断题常见 "A 对" / "B 错"，字母不是独立元素）
+if (!found.size) {
+const cands = Array.from(card.querySelectorAll('li,label,p,div,span'));
+for (const el of cands) {
+const t = clean(el.innerText);
+if (!t || t.length > 200) continue;
+const m = t.match(/^([A-H])\s*[.、．)）]?\s*([\s\S]+)$/);
+if (!m) continue;
+if (clean(m[2]).length === 0) continue;
+if (Array.from(el.querySelectorAll('*')).some((c) => /^[A-H]\s*[.、．)）]?\s*\S/.test(clean(c.innerText)))) continue;
+if (found.has(m[1])) continue;
+found.set(m[1], { letter: m[1], text: clean(m[2]), element: el });
+}
+}
+// 兜底2：仍然没有，就按 radio/checkbox 顺序生成 A~H（判断题/无字母样式）
+if (!found.size) {
+const inputs = Array.from(card.querySelectorAll('input[type=radio],input[type=checkbox]'));
+inputs.forEach((input, i) => {
+const letter = String.fromCharCode(65 + i);
+const host = input.closest('label') || input.parentElement;
+const t = clean(host && host.innerText).replace(/^[A-H]\s*[.、．)）]?\s*/, '');
+found.set(letter, { letter, text: t || letter, element: host || input });
+});
+}
+// 兜底3：判断题样式 —— 选项文字就是「对/错/正确/错误/是/否/√/×」这类单字，既无字母也无 input
+if (!found.size) {
+const TF = /^(对|错|正确|错误|是|否|√|×|✓|✗|T|F)$/;
+const pool = Array.from(card.querySelectorAll('*')).filter((el) => {
+const t = clean(el.innerText);
+if (!TF.test(t)) return false;
+return !Array.from(el.children).some((c) => TF.test(clean(c.innerText)));
+});
+pool.slice(0, 8).forEach((el, i) => {
+const letter = String.fromCharCode(65 + i);
+found.set(letter, { letter, text: clean(el.innerText), element: el });
+});
 }
 return Array.from(found.values()).sort((a, b) => a.letter.localeCompare(b.letter));
 }
@@ -298,9 +341,9 @@ options: q.options.map((o) => ({ letter: o.letter, text: o.text })),
 console.log('以下是本次发送给 DeepSeek 的题干和选项：', payload);
 let response;
 try {
-response = await fetch(`${LOCAL_URL}/answer`, {
+response = await fetch(`${BRIDGE_URL}/answer`, {
 method: 'POST',
-headers: { 'Content-Type': 'application/json', 'X-Xuexitong-Token': LOCAL_TOKEN },
+headers: { 'Content-Type': 'application/json' },
 body: JSON.stringify({ questions: payload }),
 signal: AbortSignal.timeout(900000),
 });
@@ -402,8 +445,19 @@ const next = findNextButton();
 if (!next) throw new Error('未找到页面下方的“下一节”按钮');
 app._nextUnitPending = true;
 const previousStep = app._currentStepTitle();
+const activeTitle = (el) => {
+try {
+const n = el && el.querySelector('.posCatalog_name');
+return n ? (n.getAttribute('title') || n.textContent || '').trim() : (el ? String(el.textContent || '').trim() : '');
+} catch (_) { return ''; }
+};
+const activeBefore = document.querySelector('#coursetree .posCatalog_active');
+const titleBefore = activeTitle(activeBefore);
 app._clearCheckInterval();
 app._videoEl = null;
+app._locallyDone = new Set();
+app._emptyVideoSince = 0;
+app._tryTimes = 0;
 app._isPlaying = false;
 next.scrollIntoView({ block: 'center' });
 console.log(`${previousStep || '当前学习步骤'}完成，点击页面“下一节”，等待新内容加载`);
@@ -414,13 +468,26 @@ for (let attempt = 0; attempt < 240; attempt++) {
 if (stopped) throw new Error('脚本已停止');
 await sleep(500);
 currentStep = app._currentStepTitle();
-if (currentStep !== previousStep && currentStep === '章节测验') {
+const activeNow = document.querySelector('#coursetree .posCatalog_active');
+const titleNow = activeTitle(activeNow);
+// 两个相邻节点可能都是"视频"步骤：这时 _currentStepTitle 不会变，必须靠目录节点变化判断是否已切过去
+const progressed = currentStep !== previousStep ||
+activeNow !== activeBefore ||
+(titleNow && titleBefore && titleNow !== titleBefore);
+if (progressed && currentStep === '章节测验') {
 stepReady = true;
 break;
 }
-if (currentStep !== previousStep && currentStep === '视频') {
+if (progressed && currentStep === '视频') {
 app._videoEl = null;
 if (app._getVideoEl()) {
+stepReady = true;
+break;
+}
+// 新小节标注为视频但没有 video 元素：记下起始时间，最多等 12 秒，交给 play() 判定是否空视频
+if (!app._emptyVideoSince) app._emptyVideoSince = Date.now();
+if (Date.now() - app._emptyVideoSince >= 12000) {
+console.warn('%c新小节标注为视频，但 12 秒内没有加载出 video 元素，按空视频小节处理', 'color:#FF9800');
 stepReady = true;
 break;
 }
@@ -438,10 +505,33 @@ app.play();
 
 app.nextUnit = function () {
 if (stopped || this._nextUnitPending) return;
+// 下一跳之前有已完成的小节（或后面全已完成）→ 用目录扫描一次跳过；
+// 否则沿用页面“下一节”按钮（测验页等场景必须走按钮）。
+try {
+const plan = this._findNextPendingCell();
+if (plan && !plan.target) {
+console.log("%c后面没有未完成的小节了，本课程学习完成了", "color:#4CAF50;font-weight:bold");
+return;
+}
+if (plan && plan.target && plan.skipped.length > 0) {
+this._nextUnitByTree();
+return;
+}
+} catch (_) {}
 this._nextUnitPending = true;
 goToNextStep().catch((error) => {
 this._nextUnitPending = false;
 console.error('切换下一学习步骤失败:', error);
+// 页面“下一节”按钮切换失败 → 退回目录扫描跳转（最多连续 3 次，防止死循环）
+try {
+const plan = this._findNextPendingCell();
+if (plan && plan.target && (this._btnFailFallback = (this._btnFailFallback || 0) + 1) <= 3) {
+console.warn('%c页面“下一节”按钮切换失败，改用目录扫描跳转', 'color:#FF9800;font-weight:bold');
+setTimeout(() => {
+try { this._nextUnitByTree(); } catch (e) { console.error('目录跳转也失败:', e); }
+}, 1000);
+}
+} catch (_) {}
 });
 };
 
@@ -450,6 +540,134 @@ return extractQuestions().map((q, i) => ({
 id: i + 1, type: q.kind, question: q.title,
 options: q.options.map((o) => `${o.letter}. ${o.text}`),
 }));
+};
+
+// 查看本节所有视频任务点的完成状态（多视频小节排查用）
+app.inspectVideos = function () {
+try {
+const tasks = app._collectVideoTasks();
+console.table(tasks.map((t, i) => ({
+序号: i + 1,
+平台已完成: t.finished,
+本次已播完: app._isLocallyDone(t.video),
+时长: isFinite(t.video.duration) ? Math.round(t.video.duration) : null,
+进度: +Number(t.video.currentTime || 0).toFixed(1),
+当前选中: t.video === app._videoEl,
+})));
+console.log(`本节共识别 ${tasks.length} 个视频任务点，未完成 ${tasks.filter((t) => !t.finished && !app._isLocallyDone(t.video)).length} 个`);
+return tasks.length;
+} catch (e) {
+console.error('inspectVideos 失败:', e);
+return 0;
+}
+};
+
+// 查看整棵目录树每个小节的完成状态（验证"跳过已完成小节"判据）
+app.inspectCompletedCells = function () {
+try {
+const el = app._getTreeContainer();
+const chapters = el.children('ul').children('li');
+const rows = [];
+chapters.each((ci, li) => {
+const nCells = $(li).find('.posCatalog_select:not(.firstLayer)');
+nCells.each((ni, cell) => {
+const $c = $(cell);
+rows.push({
+章: ci + 1,
+节: ni + 1,
+标题: ($c.find('.posCatalog_name').attr('title') || $c.find('.posCatalog_name').text() || '').slice(0, 22),
+已完成: app._isCellCompleted(cell),
+任务点数: app._cellTaskCount(cell),
+完成图标: $c.find('.icon_Completed').length,
+当前激活: $c.hasClass('posCatalog_active'),
+});
+});
+});
+console.table(rows);
+const done = rows.filter((r) => r.已完成).length;
+const empty = rows.filter((r) => !r.已完成 && r.任务点数 === 0).length;
+console.log(`目录共 ${rows.length} 节，判定已完成 ${done} 节，任务点为 0 可跳过 ${empty} 节，未完成 ${rows.length - done - empty} 节`);
+return rows.length;
+} catch (e) {
+console.error('inspectCompletedCells 失败:', e);
+return 0;
+}
+};
+
+// 预览"下一跳"：会跳过哪些已完成小节、最终落到哪一节（不点任何东西）
+app.inspectNextCell = function () {
+try {
+const plan = app._findNextPendingCell();
+if (plan.target) {
+console.log(`%c下一跳 → 第${plan.target.ci + 1}章 第${plan.target.ni + 1}节`, 'color:#2196F3;font-weight:bold');
+} else {
+console.log('%c后面没有未完成的小节了', 'color:#FF9800;font-weight:bold');
+}
+if (plan.skipped.length) {
+console.table(plan.skipped.map((s) => ({ 章: s.ci + 1, 节: s.ni + 1, 标题: ($(s.cell).find('.posCatalog_name').attr('title') || '').slice(0, 24), 任务点数: app._cellTaskCount(s.cell), 已完成: app._isCellCompleted(s.cell), 将会跳过: true })));
+} else {
+console.log('本次不跳过任何已完成小节');
+}
+return plan;
+} catch (e) {
+console.error('inspectNextCell 失败:', e);
+return null;
+}
+};
+
+// 全量诊断：期望题量 vs 已识别，并列出所有"像题目但没被采纳"的容器
+app.inspectQuizFull = function () {
+const docs = courseDocuments();
+const submitDoc = docs.find((d) => findButton(d, '提交'));
+const countText = submitDoc ? clean(submitDoc.body.innerText).match(/题量\s*[:：]\s*(\d+)/) : null;
+const expected = countText ? Number(countText[1]) : null;
+const questions = extractQuestions();
+console.log('%c===== 测验诊断 =====', 'color:#2196F3;font-weight:bold');
+console.log('页面题量:', expected === null ? '(页面没写“题量：”字样)' : expected);
+console.log('脚本已识别:', questions.length, questions.length === expected ? '✅ 一致' : '❌ 不一致');
+if (questions.length) {
+console.table(questions.map((q, i) => ({ 序号: i + 1, 题型: q.kind, 题干: q.title.slice(0, 40), 选项数: q.options.length })));
+}
+const KIND_ALL = /(单选题|多选题|判断题|填空题|简答题|论述题|名词解释)/g;
+const rows = [];
+for (const d of docs) {
+d.querySelectorAll('div, li, dl, table, section').forEach((el) => {
+const t = clean(el.innerText);
+if (!t || t.length > 2000) return;
+const marks = t.match(KIND_ALL);
+if (!marks) return;
+rows.push({
+tag: el.tagName,
+cls: String(el.className || '').slice(0, 28),
+id: el.id || '',
+字数: t.length,
+题型标记: marks.join('/'),
+前40字: t.slice(0, 40),
+});
+});
+}
+console.table(rows.slice(-20));
+if (!rows.length) console.warn('⚠ 整页没有题型字样，题目可能在跨域 iframe 或未渲染');
+
+// 逐题卡探测：直接看 optionElements 在每个题卡里抓到了什么
+const cards2 = [];
+for (const d of docs) {
+d.querySelectorAll('[id^="question"], .singleQuesId, .TiMu').forEach((el) => cards2.push(el));
+}
+console.log('%c--- 逐题卡选项探测 ---', 'color:#9C27B0;font-weight:bold');
+cards2.forEach((el) => {
+let opts = [];
+try { opts = optionElements(el); } catch (e) { opts = []; }
+const kind = (clean(el.innerText).match(/(单选题|多选题|判断题)/) || ['?'])[0];
+const inputs = el.querySelectorAll('input').length;
+const markers = Array.from(el.querySelectorAll('span,div,label,li,p,b,i,strong,a'))
+.filter((x) => /^[A-H]$/.test(clean(x.textContent))).length;
+console.log(
+`[${el.id || el.className || el.tagName}] 题型=${kind} 选项数=${opts.length} 字母节点=${markers} input=${inputs}` +
+(opts.length ? ' → ' + opts.map((o) => `${o.letter}:${o.text.slice(0, 8)}`).join(' ') : '')
+);
+});
+return { expected, recognized: questions.length, rows: rows.length, cards: cards2.length };
 };
 
 app._advanceChapterTest = function () {
@@ -483,7 +701,6 @@ await selectAnswers(questions, answers);
 attemptedQuizzes.add(signature);
 await submitQuiz(questions[0].doc);
 console.log('章节测验提交已确认，点击“下一节”进入新视频');
-quizBusy = false;
 await goToNextStep();
 })().catch((error) => {
 app._nextUnitPending = false;
@@ -502,6 +719,7 @@ maxRetries: 10,
 videoCheckInterval: 1000,
 guardNoProgressMs: 7000,
 guardResumeCooldownMs: 1500,
+emptyVideoWaitMs: 15000,
 autoAdvanceNoVideo: false,
 },
 _videoEl: null,
@@ -527,6 +745,8 @@ run() {
 console.log("%c=== 学习通视频与章节测验助手 V4 启动 ===", "color:#4CAF50;font-size:16px;font-weight:bold");
 this._nextUnitPending = false;
 this._chapterAdvanceTimes = 0;
+this._emptyVideoSince = 0;
+this._locallyDone = new Set();
 this._getTreeContainer();
 this._initCellData();
 console.log(`当前学习步骤：${this._currentStepTitle() || '等待页面加载'}`);
@@ -536,7 +756,7 @@ this._clearCheckInterval();
 this._bindStepNavigation();
 this.play();
 },
-nextUnit() {
+_nextUnitByTree() {
 if (this._nextUnitPending) {
 console.warn('%c已有小节切换正在进行，忽略重复请求', 'color:#FF9800');
 return;
@@ -545,30 +765,81 @@ this._nextUnitPending = true;
 this._clearCheckInterval();
 console.log("%c=== 准备切换到下一小节 ===", "color:#2196F3;font-size:14px");
 try {
-const el = this._getTreeContainer();
-const cells = el.children("ul").children("li");
-const nCells = $(cells.get(this._cellData.currentCellIndex)).find('.posCatalog_select:not(.firstLayer)');
-if (nCells.length > this._cellData.currentNCellIndex + 1) {
-const nextNIndex = this._cellData.currentNCellIndex + 1;
-console.log(`%c切换到同章节下一个视频: ${nextNIndex + 1}/${nCells.length}`, "color:#FF9800");
-this.playCurrentIndex(nCells.get(nextNIndex));
-} else {
-const nextIndex = this._cellData.currentCellIndex + 1;
-if (nextIndex >= cells.length) {
+const plan = this._findNextPendingCell();
+if (!plan.target) {
 console.log("%c=====================================", "color:#4CAF50;font-size:16px");
 console.log("%c==============本课程学习完成了==============", "color:#4CAF50;font-size:16px;font-weight:bold");
 console.log("%c=====================================", "color:#4CAF50;font-size:16px");
+this._nextUnitPending = false;
 return;
 }
-console.log(`%c切换到下一个章节: ${nextIndex + 1}/${cells.length}`, "color:#FF9800");
-this._cellData.currentCellIndex = nextIndex;
-this._cellData.currentNCellIndex = 0;
-this.playCurrentIndex();
-}
+const found = plan.target;
+this._cellData.currentCellIndex = found.ci;
+this._cellData.currentNCellIndex = found.ni;
+if (plan.skipped.length) console.log(`%c跳过 ${plan.skipped.length} 个已完成的小节`, "color:#4CAF50;font-weight:bold");
+console.log(`%c切换到: 第${found.ci + 1}章 第${found.ni + 1}节`, "color:#FF9800");
+this.playCurrentIndex(found.cell);
 } catch (error) {
 this._nextUnitPending = false;
 console.error('切换下一小节失败:', error);
 }
+},
+
+// 从当前激活节点往后找下一个"未完成"小节（自动跳过已完成），不依赖 _cellData 下标
+_findNextPendingCell() {
+const el = this._getTreeContainer();
+const chapters = el.children('ul').children('li');
+const flat = [];
+chapters.each((ci, li) => {
+$(li).find('.posCatalog_select:not(.firstLayer)').each((ni, cell) => flat.push({ ci, ni, cell }));
+});
+let curIdx = flat.findIndex((x) => $(x.cell).hasClass('posCatalog_active'));
+if (curIdx < 0) {
+curIdx = flat.findIndex((x) => x.ci === this._cellData.currentCellIndex && x.ni === this._cellData.currentNCellIndex);
+}
+const skipped = [];
+for (let i = curIdx + 1; i < flat.length; i++) {
+if (this._shouldSkipCell(flat[i].cell)) { skipped.push(flat[i]); continue; }
+return { target: flat[i], skipped, curFlatIndex: curIdx, total: flat.length };
+}
+return { target: null, skipped, curFlatIndex: curIdx, total: flat.length };
+},
+
+// 判断目录节点是否已完成（学习通目录用 .icon_Completed 标记，也兼容 title/aria-label 写法）
+_isCellCompleted(cellEl) {
+if (!cellEl) return false;
+try {
+const $c = $(cellEl);
+if ($c.find('.icon_Completed, .icon_completed, .ans-job-finished-icon, [aria-label*="已完成"], [title*="已完成"]').length > 0) return true;
+if (/icon_Completed/i.test(String(cellEl.className || ''))) return true;
+} catch (_) {}
+return false;
+},
+
+// 读取目录节点右侧的数字徽标（任务点数量）。0 表示这一节没有任务点，可以直接跳过
+_cellTaskCount(cellEl) {
+if (!cellEl) return null;
+try {
+const cands = Array.from(cellEl.querySelectorAll('span, em, i, b, div')).filter((el) => {
+if (el.closest('.posCatalog_name')) return false;   // 标题里的数字不算
+const t = (el.textContent || '').trim();
+if (!/^\d{1,3}$/.test(t)) return false;
+// 只取最内层数字节点
+if (Array.from(el.children).some((c) => /^\d{1,3}$/.test((c.textContent || '').trim()))) return false;
+if (el.getClientRects().length === 0) return false;
+return true;
+});
+if (!cands.length) return null;
+const pick = cands.find((c) => /icon|job|num|count|point/i.test(String(c.className || ''))) || cands[cands.length - 1];
+return Number((pick.textContent || '').trim());
+} catch (_) { return null; }
+},
+
+// 该小节是否可以直接跳过：已完成，或任务点数为 0（空小节/纯图文）
+_shouldSkipCell(cellEl) {
+if (!cellEl) return false;
+if (this._isCellCompleted(cellEl)) return true;
+return this._cellTaskCount(cellEl) === 0;
 },
 _clearCheckInterval() {
 if (this._checkInterval) {
@@ -581,6 +852,7 @@ this._clearCheckInterval();
 this._guardLastTime = 0;
 this._guardLastWallTs = 0;
 this._guardLastResumeTs = 0;
+this._mediaReloadTries = 0;
 this._checkInterval = setInterval(() => {
 this._checkVideoStatus();
 }, this.configs.videoCheckInterval);
@@ -605,15 +877,102 @@ console.error("静音恢复播放失败:", err);
 });
 });
 },
+_mediaReloadTries: 0,
+_mediaBrokenAt: 0,
+_handleBrokenMedia(video) {
+const now = Date.now();
+const code = video.error && video.error.code;
+const reason = code === 4 ? '资源地址不支持/被拒绝(SRC_NOT_SUPPORTED)'
+: code === 2 ? '网络错误(MEDIA_ERR_NETWORK)'
+: code === 3 ? '解码失败(MEDIA_ERR_DECODE)'
+: `无可用源(networkState=${video.networkState})`;
+if (now - this._mediaBrokenAt > 15000) {
+this._mediaBrokenAt = now;
+console.error(`%c视频源加载不了：${reason}。已暂停保活重试以免无限刷屏。地址：${(video.currentSrc || video.src || '').slice(0, 120)}`, 'color:#F44336;font-weight:bold');
+}
+// 已完成的小节：平台不再下发媒体流，令牌也会过期 → 视频源必然坏。别硬修，直接跳下一节。
+const completedMark = document.querySelector('.posCatalog_active .icon_Completed');
+if (completedMark) {
+this._clearCheckInterval();
+console.warn('%c当前小节已标记“已完成”，平台不再下发媒体流（视频源必然失效），直接跳到下一节', 'color:#2196F3;font-weight:bold');
+setTimeout(() => {
+try {
+this.nextUnit();
+} catch (e) {
+console.error('自动跳到下一节失败，请手动点“下一节”：', e);
+}
+}, 800);
+return;
+}
+// 网络层断流（代理/限速掐断长连接）：不要立刻 load 重试，否则会加剧断流
+if (code === 2) {
+this._clearCheckInterval();
+console.warn('%c视频流被网络中断（MEDIA_ERR_NETWORK）：通常是代理或限速掐断长连接。请给 *.cldisk.com 加直连规则后刷新重进本节。60 秒后自动重试一次。', 'color:#FF9800;font-weight:bold');
+setTimeout(() => {
+try {
+if (this._videoEl) {
+this._videoEl.referrerPolicy = 'unsafe-url';
+this._videoEl.load();
+}
+this._mediaReloadTries = 0;
+this.play();
+} catch (_) {}
+}, 60000);
+return;
+}
+if (this._mediaReloadTries < 2) {
+this._mediaReloadTries++;
+setTimeout(() => {
+try {
+video.referrerPolicy = 'unsafe-url';
+video.load();
+video.play().catch(() => {});
+} catch (_) {}
+}, 2000 * this._mediaReloadTries);
+return;
+}
+this._clearCheckInterval();
+// 自动恢复：先重新进入本节拿新令牌，还不行就跳到下一节，避免整条流程停在这里
+this._nodeRecoveryCount = (this._nodeRecoveryCount || 0) + 1;
+console.warn(`%c本节视频多次重载仍失败（第 ${this._nodeRecoveryCount} 次），尝试重新进入本节以获取新的视频地址（referrerPolicy=${video.referrerPolicy}, document.referrer=${document.referrer || '(空)'}）`, 'color:#FF9800;font-weight:bold');
+if (this._nodeRecoveryCount <= 2) {
+const activeCell = document.querySelector('#coursetree .posCatalog_active');
+setTimeout(() => {
+try {
+if (activeCell) this.playCurrentIndex(activeCell);
+else this.play();
+} catch (e) { console.error('重新进入本节失败:', e); }
+}, 1500);
+return;
+}
+this._nodeRecoveryCount = 0;
+console.warn('%c连续重进本节仍失败，自动跳到下一节继续', 'color:#FF9800;font-weight:bold');
+setTimeout(() => {
+try { this.nextUnit(); } catch (e) { console.error('跳过失败小节失败:', e); }
+}, 800);
+},
 _checkVideoStatus() {
 try {
 const video = this._getVideoEl();
 if (!video) return;
+if (video.error || (video.readyState === 0 && video.networkState === 3)) return this._handleBrokenMedia(video);
 video.muted = true;
 video.defaultMuted = true;
 video.volume = 0;
 if (video.paused && this._isPlaying) {
 console.log("%c检测到视频暂停，尝试恢复播放...", "color:#FF5722");
+// 播到片尾后再 play() 只会从头重播，必须先判"已完成"
+const nearEnd = isFinite(video.duration) && video.duration > 0 && video.currentTime >= video.duration - 1.5;
+if (nearEnd) {
+console.log("%c视频已播放到结尾，检查本节是否还有未完成的视频", "color:#9C27B0;font-weight:bold");
+this._isPlaying = false;
+this._clearCheckInterval();
+if (this._videoEl) this._markLocalDone(this._videoEl);
+setTimeout(() => {
+try { this._afterVideoEnded(); } catch (e) { console.error('切换失败:', e); }
+}, 800);
+return;
+}
 this._tryResumePlayback("paused");
 } else if (this._isPlaying && !video.ended) {
 const now = Date.now();
@@ -637,13 +996,15 @@ this._guardLastTime = current;
 if (video.ended && this._isPlaying) {
 console.log("%c检测到视频结束，准备切换下一个...", "color:#9C27B0");
 this._isPlaying = false;
-setTimeout(() => this.nextUnit(), 1000);
+if (this._videoEl) this._markLocalDone(this._videoEl);
+setTimeout(() => this._afterVideoEnded(), 1000);
 }
 } catch (e) {
 console.error("视频状态检查失败:", e);
 }
 },
 _tryTimes: 0,
+_nodeRecoveryCount: 0,
 _stepAdvanceTimes: 0,
 _stepSwitchAt: 0,
 _stepSwitchPending: false,
@@ -660,10 +1021,56 @@ this._clearCheckInterval();
 this._advanceChapterTest();
 return;
 }
+if (this._currentStepTitle() !== '视频') this._emptyVideoSince = 0;
+// 当前小节的目录节点已被标记完成 → 自动跳到下一个未完成的小节
+try {
+const activeCell = document.querySelector('#coursetree .posCatalog_active');
+if (activeCell && this._shouldSkipCell(activeCell)) {
+const tc = this._cellTaskCount(activeCell);
+const why = this._isCellCompleted(activeCell) ? '已标记完成' : `任务点数为 ${tc}（空小节）`;
+console.log(`%c当前小节${why}，自动跳到下一个未完成的小节`, 'color:#4CAF50;font-weight:bold');
+this._isPlaying = false;
+this._clearCheckInterval();
+setTimeout(() => {
+try { this.nextUnit(); } catch (e) { console.error('跳过已完成小节失败:', e); }
+}, 600);
+return;
+}
+} catch (_) {}
+// 本节所有视频任务点都已完成（平台标记或本次刚播完）→ 进入下一小节
+try {
+const allTasks = this._collectVideoTasks();
+if (allTasks.length && allTasks.every((t) => t.finished || this._isLocallyDone(t.video))) {
+console.log('%c本节视频任务点已全部完成，切换下一小节', 'color:#4CAF50;font-weight:bold');
+this._isPlaying = false;
+this._clearCheckInterval();
+setTimeout(() => {
+try { this.nextUnit(); } catch (e) { console.error('切下一节失败:', e); }
+}, 600);
+return;
+}
+} catch (_) {}
 const el = this._getVideoEl();
-if (el == null) {
+const noSource = !!el && !(el.currentSrc || el.src || (el.querySelector && el.querySelector('source[src]')));
+if (el && !noSource) this._emptyVideoSince = 0;
+if (el == null || noSource) {
 if (this._currentStepTitle() === '视频') {
-throw new Error('视频组件尚未加载完成');
+// 小节标注为"视频"但拿不到可用的 video / 视频源为空：等一会儿仍没有就判定为空视频小节，直接跳过
+if (!this._emptyVideoSince) this._emptyVideoSince = Date.now();
+const waitedMs = Date.now() - this._emptyVideoSince;
+const limitMs = this.configs.emptyVideoWaitMs || 15000;
+if (waitedMs >= limitMs) {
+this._emptyVideoSince = 0;
+this._tryTimes = 0;
+this._isPlaying = false;
+this._clearCheckInterval();
+console.warn(`%c本节标注为“视频”，但等了 ${Math.round(waitedMs / 1000)} 秒仍没有可播放的视频（空视频小节），自动跳过`, 'color:#FF9800;font-weight:bold');
+setTimeout(() => {
+try { this.nextUnit(); } catch (e) { console.error('跳过空视频小节失败:', e); }
+}, 800);
+return;
+}
+throw new Error(noSource ? '视频元素没有可用源（空视频）' : '视频组件尚未加载完成');
 }
 if (this._advanceLearningStep()) {
 console.log("%c当前不在视频页，已尝试切到下一学习步骤，2秒后重试", "color:#607D8B");
@@ -686,6 +1093,17 @@ console.warn('%c当前小节未发现视频或可识别的学习步骤，已安�
 }
 return;
 }
+// 视频已经在片尾（重新进入时常见）：按播放完成处理，避免从头重播或卡住
+try {
+if (el && isFinite(el.duration) && el.duration > 0 && el.currentTime >= el.duration - 1.5) {
+console.log('%c当前视频已在片尾，直接按播放完成处理', 'color:#607D8B');
+this._markLocalDone(el);
+this._isPlaying = false;
+this._clearCheckInterval();
+setTimeout(() => { try { this._afterVideoEnded(); } catch (e) { console.error('片尾切换失败:', e); } }, 500);
+return;
+}
+} catch (_) {}
 this._isPlaying = true;
 this._videoEventHandle();
 try {
@@ -694,6 +1112,8 @@ el.defaultMuted = true;
 el.volume = 0;
 await el.play();
 this._tryTimes = 0;
+this._nodeRecoveryCount = 0;
+this._btnFailFallback = 0;
 console.log('%c视频开始播放，保持页面默认播放速度', 'color:#4CAF50');
 this._startVideoMonitoring();
 } catch (playError) {
@@ -826,7 +1246,10 @@ this.play();
 }
 },
 playCurrentIndex(nCell) {
-this._nextUnitPending = false;
+this._videoEl = null;   // 换节必须清缓存，否则会盯着上一节已移除的 video 元素
+this._locallyDone = new Set();   // 换节后"本地已播完"标记作废
+this._emptyVideoSince = 0;   // 换节后重置"空视频等待"计时
+this._tryTimes = 0;
 if (!nCell) {
 const el = this._getTreeContainer();
 const cells = el.children("ul").children("li");
@@ -837,6 +1260,7 @@ const $nCell = $(nCell);
 const clickableSpan = $nCell.find(".posCatalog_name")[0];
 if (!clickableSpan) {
 console.error("%c===========找不到可点击的课程节点，播放下一个视频失败==============", "color:#F44336");
+this._nextUnitPending = false;
 return;
 }
 console.log(`%c点击切换到: ${$(clickableSpan).attr('title') || '未知标题'}`, "color:#2196F3");
@@ -846,6 +1270,8 @@ this._isPlaying = false;
 console.log("%c等待视频加载...", "color:#FF9800");
 setTimeout(() => {
 this._initCellData();
+// 页面切换稳定后才释放锁，避免 3 秒加载窗口内被重复的 nextUnit 再跳一次
+this._nextUnitPending = false;
 if (this.configs.autoplay) {
 this.play();
 }
@@ -891,6 +1317,28 @@ this._treeContainerEl = el;
 return this._treeContainerEl;
 },
 _getVideoEl() {
+// 换节后旧的 video 元素会被移出文档，但缓存还指着它（表现为 readyState=0 / networkState=3 且不报错）
+if (this._videoEl && !this._videoEl.isConnected) this._videoEl = null;
+
+// 本节可能有多个视频任务点（部分已完成）：缓存若已完成就丢弃，改选未完成的那个
+try {
+const tasks = this._collectVideoTasks();
+if (tasks.length) {
+if (this._videoEl) {
+const cached = tasks.find((t) => t.video === this._videoEl);
+if (cached && (cached.finished || this._isLocallyDone(cached.video))) this._videoEl = null;
+}
+if (!this._videoEl) {
+const pending = tasks.find((t) => !t.finished && !this._isLocallyDone(t.video));
+if (pending) {
+this._videoEl = pending.video;
+const doneCount = tasks.filter((t) => t.finished || this._isLocallyDone(t.video)).length;
+console.log(`%c本节共 ${tasks.length} 个视频任务点，${doneCount} 个已完成，选择下一个未完成的播放`, 'color:#607D8B');
+}
+}
+}
+} catch (_) {}
+
 if (!this._videoEl) {
 try {
 const findVideo = (frame, depth) => {
@@ -898,7 +1346,8 @@ if (depth > 2) return null;
 const frameDocument = frame.contentDocument || frame.contentWindow?.document;
 if (!frameDocument) return null;
 const $frameDocument = $(frameDocument);
-const directVideo = $frameDocument.find('video#video_html5_api, video[id*="video_html5"]').get(0);
+const directVideo = $frameDocument.find('video#video_html5_api, video[id*="video_html5"]').get(0)
+|| $frameDocument.find('video').get(0);
 if (directVideo) return directVideo;
 const nestedFrames = $frameDocument.find('iframe.ans-insertvideo-online, iframe[src*="video"]');
 for (const nestedFrame of nestedFrames.toArray()) {
@@ -911,9 +1360,6 @@ for (const frame of $('iframe').toArray()) {
 const video = findVideo(frame, 0);
 if (video) {
 this._videoEl = video;
-video.muted = true;
-video.defaultMuted = true;
-video.volume = 0;
 break;
 }
 }
@@ -923,7 +1369,94 @@ return null;
 }
 }
 if (!this._videoEl) return null;
-return this._videoEl;
+
+const video = this._videoEl;
+video.muted = true;
+video.defaultMuted = true;
+video.volume = 0;
+// s2.cldisk.com 等 CDN 强校验 Referer：缺了就 403 → MEDIA_ERR_SRC_NOT_SUPPORTED。
+// 页面/iframe 可能设了 no-referrer，这里强行改回完整 Referer 策略。
+try {
+if (video.referrerPolicy !== 'unsafe-url') {
+const wasBroken = !!video.error || video.readyState === 0;
+video.referrerPolicy = 'unsafe-url';
+if (wasBroken) {
+console.warn('%c已把 video 的 referrerPolicy 设为 unsafe-url 并重新加载（修复 CDN 403 防盗链）', 'color:#FF9800');
+video.load();
+video.play().catch(() => {});
+}
+}
+} catch (_) {}
+return video;
+},
+
+// 收集页面（含 iframe）里所有视频元素，并判断各自任务点是否已完成
+_collectVideoTasks() {
+const tasks = [];
+const seen = new Set();
+const visitDoc = (doc, depth) => {
+if (!doc || depth > 2) return;
+let videos = [];
+try {
+videos = Array.from(doc.querySelectorAll('video#video_html5_api, video[id*="video_html5"]'));
+if (!videos.length) videos = Array.from(doc.querySelectorAll('video'));
+} catch (_) {}
+videos.forEach((v) => {
+if (seen.has(v)) return;
+seen.add(v);
+tasks.push({ video: v, finished: this._isVideoFinished(v) });
+});
+let frames = [];
+try { frames = Array.from(doc.querySelectorAll('iframe')); } catch (_) {}
+frames.forEach((f) => {
+let sub = null;
+try { sub = f.contentDocument || (f.contentWindow && f.contentWindow.document); } catch (_) {}
+if (sub) visitDoc(sub, depth + 1);
+});
+};
+visitDoc(document, 0);
+return tasks;
+},
+
+// 判断某个 video 所在的任务点是否已被平台标记为完成
+_isVideoFinished(video) {
+try {
+let el = video;
+let hops = 0;
+while (el && hops++ < 20) {
+const cls = String(el.className || '');
+if (/ans-job-finished|job-finished/i.test(cls)) return true;
+if (el.getAttribute && /已完成/.test(el.getAttribute('aria-label') || '')) return true;
+el = el.parentElement;
+}
+// 宿主 iframe 的外层卡片（任务点标记在主页面的容器上）
+let win = video.ownerDocument && video.ownerDocument.defaultView;
+let frameEl = win && win.frameElement;
+let hop = 0;
+while (frameEl && hop++ < 6) {
+const fcls = String(frameEl.className || '');
+if (/ans-job-finished|job-finished/i.test(fcls)) return true;
+const card = frameEl.closest && frameEl.closest('.ans-attach-ct, [class*="ans-attach"], [class*="ans-job"]');
+if (card) {
+const ccls = String(card.className || '');
+if (/ans-job-finished|job-finished/i.test(ccls)) return true;
+if (card.querySelector && card.querySelector('.icon_Completed, .ans-job-finished-icon, [aria-label*="已完成"]')) return true;
+}
+const owner = frameEl.ownerDocument;
+if (!owner || owner === document) break;
+const w = owner.defaultView;
+frameEl = w && w.frameElement;
+}
+} catch (_) {}
+return false;
+},
+
+_markLocalDone(video) {
+if (!this._locallyDone) this._locallyDone = new Set();
+this._locallyDone.add(video);
+},
+_isLocallyDone(video) {
+return !!(this._locallyDone && this._locallyDone.has(video));
 },
 _videoEventHandle() {
 const el = this._videoEl;
@@ -959,7 +1492,21 @@ const title = this._cellData.currentVideoTitle;
 console.warn(`%c============'${title}' 播放完成=============`, "color:#4CAF50;font-weight:bold");
 this._isPlaying = false;
 this._clearCheckInterval();
-setTimeout(() => this.nextUnit(), 1000);
+const doneEl = (e && e.target) || this._videoEl;
+if (doneEl) this._markLocalDone(doneEl);
+setTimeout(() => this._afterVideoEnded(), 1000);
+},
+// 一个视频播完：本节还有未完成的视频任务点就继续播下一个，否则才切到下一小节
+_afterVideoEnded() {
+const tasks = this._collectVideoTasks();
+const pending = tasks.filter((t) => !t.finished && !this._isLocallyDone(t.video));
+if (pending.length) {
+console.log(`%c本节还有 ${pending.length} 个未完成的视频任务点，继续播下一个`, 'color:#2196F3;font-weight:bold');
+this._videoEl = pending[0].video;
+this.play();
+return;
+}
+this.nextUnit();
 },
 _handleVideoLoaded(e) {
 console.log(`%c============视频加载完成=============`, "color:#2196F3");

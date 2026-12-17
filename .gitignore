@@ -26,3 +26,13 @@ pnpm-lock.yaml
 *.njsproj
 *.sln
 *.sw?
+
+# secrets / 本地桥数据
+deepseek-key.txt
+answers.json
+quiz-latest.json
+
+# 本地运行产物
+night-report.md
+watchdog.pid
+watch.log.old

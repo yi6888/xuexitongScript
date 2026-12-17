@@ -46,8 +46,43 @@ async function readApiKey() {
     });
 }
 
-const apiKey = await readApiKey();
+// Key 来源优先级：deepseek-key.txt → 环境变量 → 交互输入
+const keyFile = fileURLToPath(new URL('./deepseek-key.txt', import.meta.url));
+function loadApiKeySync() {
+    const candidates = [];
+    try {
+        const raw = readFileSync(keyFile, 'utf8');
+        const cleaned = raw.replace(/^\uFEFF/, '').replace(/Bearer\s+/gi, '').replace(/["'\s\r\n]/g, '');
+        if (cleaned) candidates.push({ key: cleaned, from: keyFile });
+    } catch (_) { /* 没有 key 文件 */ }
+    const env = (process.env.DEEPSEEK_API_KEY || '').trim();
+    if (env) candidates.push({ key: env, from: '环境变量 DEEPSEEK_API_KEY' });
+    return candidates[0] || null;
+}
+
+const loaded = loadApiKeySync();
+const apiKey = loaded ? loaded.key : await readApiKey();
 if (!apiKey) throw new Error('未输入 DeepSeek API Key');
+if (loaded) console.log(`已从 ${loaded.from} 读取 API Key（${apiKey.slice(0, 4)}…${apiKey.slice(-4)}）`);
+
+// 启动即校验 Key，避免等到答题时才 401
+try {
+    const probe = await fetch('https://api.deepseek.com/models', {
+        headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+    });
+    if (!probe.ok) {
+        const detail = (await probe.text().catch(() => '')).slice(0, 300);
+        console.error(`\n❌ API Key 校验失败 HTTP ${probe.status}`);
+        console.error(detail);
+        if (probe.status === 401) console.error('→ Key 无效：可能已删除、复制不完整，或不是 API Key。去 platform.deepseek.com → API Keys 重建。');
+        if (probe.status === 402) console.error('→ Key 有效但余额不足，请充值。');
+        console.error('\n修正后重新启动本窗口即可。\n');
+        process.exit(1);
+    }
+    console.log('✅ API Key 校验通过');
+} catch (e) {
+    console.error(`\n⚠ 无法连接 api.deepseek.com（${e.message}）。如果本机走代理，请确认已开启；服务仍会继续启动。\n`);
+}
 const script = readFileSync(scriptPath, 'utf8');
 if (!/const LOCAL_TOKEN = '[^']*';/.test(script)) throw new Error('控制台脚本缺少本地令牌位置');
 
