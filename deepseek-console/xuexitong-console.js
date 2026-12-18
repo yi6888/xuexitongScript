@@ -458,6 +458,7 @@ app._videoEl = null;
 app._locallyDone = new Set();
 app._emptyVideoSince = 0;
 app._tryTimes = 0;
+app._docScrollAttempts = 0;
 app._isPlaying = false;
 next.scrollIntoView({ block: 'center' });
 console.log(`${previousStep || '当前学习步骤'}完成，点击页面“下一节”，等待新内容加载`);
@@ -612,6 +613,31 @@ return plan;
 } catch (e) {
 console.error('inspectNextCell 失败:', e);
 return null;
+}
+};
+
+// 查看当前页面的可滚动容器（图文/文档任务点排查用）
+app.inspectScroll = function () {
+try {
+const cands = app._findScrollableContainers();
+if (!cands.length) {
+console.log('%c没有发现可滚动容器', 'color:#FF9800');
+return 0;
+}
+console.table(cands.map((c, i) => ({
+序号: i + 1,
+depth: c.depth,
+tag: c.el.tagName,
+cls: String(c.el.className || '').slice(0, 28),
+可滚动: c.range,
+可见高: c.el.clientHeight,
+图片数: c.images,
+已到底: c.el.scrollTop + c.el.clientHeight >= c.el.scrollHeight - 5,
+})));
+return cands.length;
+} catch (e) {
+console.error('inspectScroll 失败:', e);
+return 0;
 }
 };
 
@@ -1058,12 +1084,29 @@ if (this._currentStepTitle() === '视频') {
 // 小节标注为"视频"但拿不到可用的 video / 视频源为空：等一会儿仍没有就判定为空视频小节，直接跳过
 if (!this._emptyVideoSince) this._emptyVideoSince = Date.now();
 const waitedMs = Date.now() - this._emptyVideoSince;
+// 等 2 秒仍没有 video，且 iframe 里有可滚动的图文内容 → 直接按图文任务点滚动处理（不再等 15 秒）
+if (waitedMs >= 2000) {
+const docCand = this._findScrollableContainers().find((c) => c.depth > 0);
+if (docCand) {
+this._emptyVideoSince = 0;
+console.warn('%c页面没有 video，但检测到 iframe 内可滚动的图文文档，按图文任务点处理', 'color:#2196F3;font-weight:bold');
+await this._completeDocumentByScroll();
+return;
+}
+}
 const limitMs = this.configs.emptyVideoWaitMs || 15000;
 if (waitedMs >= limitMs) {
 this._emptyVideoSince = 0;
 this._tryTimes = 0;
 this._isPlaying = false;
 this._clearCheckInterval();
+// 等待超时：先看是不是图文/文档任务点（可滚动容器里有内容图片），是的话按图文流程完成
+const scrollCands = this._findScrollableContainers();
+if (scrollCands.length) {
+console.warn('%c视频页等待超时，但检测到可滚动的图文/文档内容，改为图文任务点处理', 'color:#2196F3;font-weight:bold');
+await this._completeDocumentByScroll();
+return;
+}
 console.warn(`%c本节标注为“视频”，但等了 ${Math.round(waitedMs / 1000)} 秒仍没有可播放的视频（空视频小节），自动跳过`, 'color:#FF9800;font-weight:bold');
 setTimeout(() => {
 try { this.nextUnit(); } catch (e) { console.error('跳过空视频小节失败:', e); }
@@ -1083,6 +1126,8 @@ if (this._isChapterTest()) {
 this._advanceChapterTest();
 return;
 }
+// 图文/文档任务点（无视频、非测验）：分多次滚动到底完成任务
+if (await this._completeDocumentByScroll()) return;
 this._isPlaying = false;
 this._clearCheckInterval();
 if (this.configs.autoAdvanceNoVideo) {
@@ -1251,6 +1296,7 @@ this._videoEl = null;   // 换节必须清缓存，否则会盯着上一节已�
 this._locallyDone = new Set();   // 换节后"本地已播完"标记作废
 this._emptyVideoSince = 0;   // 换节后重置"空视频等待"计时
 this._tryTimes = 0;
+this._docScrollAttempts = 0;
 if (!nCell) {
 const el = this._getTreeContainer();
 const cells = el.children("ul").children("li");
@@ -1458,6 +1504,94 @@ this._locallyDone.add(video);
 },
 _isLocallyDone(video) {
 return !!(this._locallyDone && this._locallyDone.has(video));
+},
+
+// 收集可滚动容器（主文档 + iframe），用于图文/文档任务点自动滚动
+_findScrollableContainers() {
+const out = [];
+const seen = new Set();
+const scan = (doc, depth) => {
+if (!doc || depth > 3) return;
+try {
+const els = doc.querySelectorAll('*');
+for (const el of els) {
+try {
+if (seen.has(el)) continue;
+if (el.closest && el.closest('#coursetree, .posCatalog, .prev_ul, .prev_list')) continue;
+if (!el.getClientRects().length) continue;
+const range = el.scrollHeight - el.clientHeight;
+if (range < 120) continue;
+const cs = doc.defaultView.getComputedStyle(el);
+const oy = cs.overflowY;
+if (!(oy === 'auto' || oy === 'scroll' || oy === 'overlay')) continue;
+if (el.clientHeight < 150 || el.clientWidth < 250) continue;
+seen.add(el);
+out.push({ doc, el, range, images: el.querySelectorAll('img').length, depth });
+} catch (_) {}
+}
+const se = doc.scrollingElement || doc.documentElement;
+if (se && !seen.has(se) && depth > 0) {
+const range = se.scrollHeight - se.clientHeight;
+if (range >= 120) {
+seen.add(se);
+out.push({ doc, el: se, range, images: doc.querySelectorAll('img').length, depth });
+}
+}
+} catch (_) {}
+try {
+doc.querySelectorAll('iframe').forEach((f) => {
+try { scan(f.contentDocument, depth + 1); } catch (_) {}
+});
+} catch (_) {}
+};
+scan(document, 0);
+out.sort((a, b) => (b.depth > 0 ? 1 : 0) - (a.depth > 0 ? 1 : 0) || (b.images > 0 ? 1 : 0) - (a.images > 0 ? 1 : 0) || b.range - a.range);
+return out;
+},
+
+// 图文/文档任务点：分多次把滚动条拖到底，触发平台的“已读/完成”事件
+async _completeDocumentByScroll() {
+if (this._docScrollInProgress) return true;
+const cands = this._findScrollableContainers();
+if (!cands.length) return false;
+const best = cands[0];
+const el = best.el;
+const total = Math.max(0, el.scrollHeight - el.clientHeight);
+this._docScrollInProgress = true;
+this._docScrollAttempts = (this._docScrollAttempts || 0) + 1;
+console.log(`%c检测到图文/文档任务点（可滚动 ${total}px，图片 ${best.images} 张），开始分 8 次滚动到底（第 ${this._docScrollAttempts} 次）`, 'color:#2196F3;font-weight:bold');
+try {
+const steps = 8;
+for (let i = 1; i <= steps; i++) {
+el.scrollTop = Math.round((total * i) / steps);
+el.dispatchEvent(new Event('scroll', { bubbles: true }));
+await new Promise((r) => setTimeout(r, 650));
+}
+// 有些文档是“图片懒加载 + 到底部才算读完”，再等平台响应
+await new Promise((r) => setTimeout(r, 2500));
+} finally {
+this._docScrollInProgress = false;
+}
+const activeCell = document.querySelector('#coursetree .posCatalog_active');
+if (activeCell && this._shouldSkipCell(activeCell)) {
+console.log('%c图文任务点已完成，切换到下一节', 'color:#4CAF50;font-weight:bold');
+this._docScrollAttempts = 0;
+this._clearCheckInterval();
+setTimeout(() => { try { this.nextUnit(); } catch (e) { console.error('切换下一节失败:', e); } }, 500);
+return true;
+}
+if (this._advanceLearningStep()) {
+console.log('%c图文任务点滚动完成，切换到下一个学习步骤', 'color:#607D8B');
+return true;
+}
+if (this._docScrollAttempts < 2) {
+console.warn(`%c已滚动到底（第 ${this._docScrollAttempts} 次），平台尚未标记完成，3 秒后再检查一次`, 'color:#FF9800');
+setTimeout(() => { try { this.play(); } catch (_) {} }, 3000);
+} else {
+this._docScrollAttempts = 0;
+console.warn('%c连续滚动 2 次仍未标记完成，停止重试，请手动确认这一节', 'color:#FF9800;font-weight:bold');
+}
+return true;
 },
 _videoEventHandle() {
 const el = this._videoEl;
